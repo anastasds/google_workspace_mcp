@@ -1,45 +1,42 @@
+# OpenShift-friendly, arbitrary UID, no /tmp writes at runtime
 FROM python:3.11-slim
 
-WORKDIR /app
+# --- Build-time deps (as root) ---
+RUN apt-get update && apt-get install -y --no-install-recommends curl \
+  && rm -rf /var/lib/apt/lists/*
 
-# Install system dependencies
-RUN apt-get update && apt-get install -y \
-    curl \
-    && rm -rf /var/lib/apt/lists/*
-
-# Install uv for faster dependency management
+# Dependency manager
 RUN pip install --no-cache-dir uv
 
+# --- App workspace ---
+WORKDIR /app
 COPY . .
 
-# Install Python dependencies using uv sync
-RUN uv sync --frozen --no-dev
+# Build deps with uv, but keep build caches out of the final image
+ENV UV_CACHE_DIR=/tmp/build-uv-cache \
+    XDG_CACHE_HOME=/tmp/build-cache
+RUN uv sync --frozen --no-dev \
+ && rm -rf "$UV_CACHE_DIR" "$XDG_CACHE_HOME"
 
-# Create non-root user for security
-RUN useradd --create-home --shell /bin/bash app \
-    && chown -R app:app /app
+# Prepare app-owned, group-writable cache dirs (gid 0 pattern for OpenShift)
+RUN mkdir -p /app/.cache/uv /app/store_creds \
+ && chmod -R 0777 /app
 
-# Give read and write access to the store_creds volume
-RUN mkdir -p /app/store_creds \
-    && chown -R app:app /app/store_creds \
-    && chmod 755 /app/store_creds
+# --- Runtime env: use app-local caches, never /tmp ---
+ENV HOME=/app \
+    XDG_CACHE_HOME=/app/.cache \
+    UV_CACHE_DIR=/app/.cache/uv \
+    PORT=8000 \
+    TOOL_TIER="" \
+    TOOLS=""
 
-USER app
+# Run as non-root; OpenShift may still override UID, which is fine.
+USER 1001
 
-# Expose port (use default of 8000 if PORT not set)
 EXPOSE 8000
-# Expose additional port if PORT environment variable is set to a different value
-ARG PORT
-EXPOSE ${PORT:-8000}
 
-# Health check
 HEALTHCHECK --interval=30s --timeout=10s --start-period=30s --retries=3 \
-    CMD sh -c 'curl -f http://localhost:${PORT:-8000}/health || exit 1'
+  CMD curl -f "http://localhost:${PORT}/health" || exit 1
 
-# Set environment variables for Python startup args
-ENV TOOL_TIER=""
-ENV TOOLS=""
-
-# Use entrypoint for the base command and CMD for args
-ENTRYPOINT ["/bin/sh", "-c"]
+ENTRYPOINT ["/bin/sh", "-lc"]
 CMD ["uv run main.py --transport streamable-http ${TOOL_TIER:+--tool-tier \"$TOOL_TIER\"} ${TOOLS:+--tools $TOOLS}"]
